@@ -194,39 +194,45 @@ def get_fills_history(inst_type: str, before: str | None = None, limit: int = 10
     return okx_request("GET", "/api/v5/trade/fills-history", params)
 
 
-def get_recent_fills(inst_type: str, limit: int = 100) -> list[dict]:
+def get_recent_fills(inst_type: str, limit: int = 100, after: str | None = None) -> list[dict]:
     """최근 체결 조회 - /trade/fills. fills-history와 달리 방금 일어난 체결도
-    거의 실시간으로 반영되는 엔드포인트라, 신규 체결 감지는 이쪽을 쓴다."""
-    return okx_request("GET", "/api/v5/trade/fills", {"instType": inst_type, "limit": str(limit)})
+    거의 실시간으로 반영되는 엔드포인트라, 신규 체결 감지는 이쪽을 쓴다.
+    after를 주면 그 billId보다 오래된 것을 준다(다음 쪽)."""
+    return okx_request("GET", "/api/v5/trade/fills", {"instType": inst_type, "limit": str(limit), "after": after})
+
+
+def _fills_page(inst_type: str, limit: int, after: str | None = None, tries: int = 3) -> list[dict]:
+    """일시 오류는 다시 시도하고, 끝내 안 되면 예외를 그대로 올린다. 못 받은 것을 '체결 없음'으로
+    넘기면 새 포지션만 저장돼 그 매매 알림이 영영 빠진다."""
+    for i in range(tries):
+        try:
+            return get_recent_fills(inst_type, limit=limit, after=after)
+        except Exception as e:
+            print(f"체결 내역 조회 실패 ({inst_type}, {i + 1}/{tries}): {e}")
+            if i == tries - 1:
+                raise
+            time.sleep(2 * (i + 1))
+
+
+FILL_MAX_PAGES = 20
 
 
 def get_new_fills(last_bill_id: str | None) -> list[dict]:
     """직전 체크포인트 이후 발생한 모든 체결을, 오래된 순서로 정렬해 반환한다.
-    체크포인트가 없으면(비정상 복구 상황) 0으로 간주해 최근 체결을 전부 '새 것'으로
-    취급하되, 한 번에 텔레그램으로 쏟아붓다 레이트리밋에 걸리는 걸 막기 위해
-    조회량 자체를 30건으로 제한한다 (평상시 5분 간격 폴링에서는 이보다 훨씬 적게
-    쌓이므로 정상 운영에는 지장 없다).
-
-    OKX의 `before` 파라미터가 정확히 어느 방향을 반환하는지 100% 확신할 수 없어서
-    (문서상 관례로는 "이 billId보다 새로운 것"이지만, 실제 이 파라미터에 의존하다가
-    아무것도 안 잡히는 문제가 있었다) - 아예 그 파라미터 없이 최근 체결 목록을
-    통째로 가져온 뒤, billId를 직접 숫자로 비교해서 새 것만 걸러낸다. 이러면
-    페이지네이션 파라미터의 방향에 의존하지 않아도 된다."""
+    최근 것부터 100건씩 체크포인트에 닿을 때까지 거슬러 받고, billId를 직접 비교해 새 것만 고른다.
+    체크포인트가 없으면(비정상 복구 상황) 한 번에 텔레그램으로 쏟아붓지 않게 최근 30건만 본다."""
     last_bid = int(last_bill_id) if last_bill_id else 0
     all_fills = []
     for inst_type in INST_TYPES:
-        try:
-            fills = get_recent_fills(inst_type, limit=30)  # 실시간 반영되는 엔드포인트
-        except Exception as e:
-            print(f"체결 내역 조회 실패 ({inst_type}): {e}")
-            fills = []
+        fills = _fills_page(inst_type, 100 if last_bid else 30)
+        page = fills
+        for _ in range(FILL_MAX_PAGES - 1):
+            if not last_bid or len(page) < 100 or min(int(f["billId"]) for f in page) <= last_bid:
+                break
+            page = _fills_page(inst_type, 100, after=str(min(int(f["billId"]) for f in page)))
+            fills = fills + page
         new_ones = [f for f in fills if int(f["billId"]) > last_bid]
-        if fills:
-            bids = [int(x["billId"]) for x in fills]
-            print(f"[fills] {inst_type}: 조회 {len(fills)}건 중 신규 {len(new_ones)}건 "
-                  f"(체크포인트={last_bid}, 조회된 billId 범위={min(bids)}~{max(bids)})")
-        else:
-            print(f"[fills] {inst_type}: 조회 0건 (체크포인트={last_bid})")
+        print(f"[fills] {inst_type}: 조회 {len(fills)}건 중 신규 {len(new_ones)}건 (체크포인트={last_bid})")
         all_fills.extend(new_ones)
     all_fills.sort(key=lambda f: int(f["billId"]))
     return all_fills
@@ -550,8 +556,9 @@ def _classify(old_mag: float, new_mag: float, direction: str, common: dict) -> l
     return [{**common, "type": "partial_close", "direction": direction, "size_before": old_mag, "size_after": new_mag}]
 
 
-def process_fills(fills: list[dict], prev_positions: dict, curr_positions: dict) -> list[tuple[str, list[dict]]]:
-    """체결들을 오래된 순서 그대로 재생하며, 체결 하나당 (billId, 이벤트목록) 튜플을 만든다.
+def process_fills(fills: list[dict], prev_positions: dict, curr_positions: dict) -> list[tuple[str, list[dict], str, dict | None]]:
+    """체결들을 오래된 순서 그대로 재생하며, 체결 하나당 (billId, 이벤트목록, 포지션 키, 그 체결 직후의 포지션)
+    튜플을 만든다(다 청산했으면 포지션은 None).
     체결 단위로 묶어서 반환하는 이유는, 텔레그램 전송 도중 실패하더라도 "이 체결까지는
     확실히 처리됨"을 체결 단위로 체크포인트에 반영할 수 있게 하기 위해서다.
     체결 하나하나를 다 처리하므로, 같은 폴링 구간 안에 여러 매매가 있어도
@@ -570,7 +577,7 @@ def process_fills(fills: list[dict], prev_positions: dict, curr_positions: dict)
         avg_px = float(p["avgPx"]) if p.get("avgPx") else None
         ledger[key] = {"size": size, "avg_px": avg_px}
 
-    groups: list[tuple[str, list[dict]]] = []
+    groups: list[tuple[str, list[dict], str, dict | None]] = []
 
     for f in fills:
         inst_id = f["instId"]
@@ -656,7 +663,12 @@ def process_fills(fills: list[dict], prev_positions: dict, curr_positions: dict)
                 events.extend(_classify(abs(old_signed), abs(new_signed), direction, common))
             ledger[key] = {"size": new_signed, "avg_px": ledger_avg}
 
-        groups.append((f["billId"], events))
+        now = ledger[key]
+        after = None
+        if abs(now["size"]) > _ZERO_EPS:
+            after = {**ctx, "instId": inst_id, "posSide": pos_side, "pos": str(now["size"]),
+                     "avgPx": str(now["avg_px"]) if now["avg_px"] is not None else ""}
+        groups.append((f["billId"], events, key, after))
 
     return groups
 
@@ -1306,6 +1318,9 @@ def main():
         print("최초 실행: 베이스라인 저장 및 요약 메시지 전송 완료")
         return
 
+    # 체결부터 받는다: 여기서 실패하면 아무것도 저장하지 않고 끝나 다음 실행이 그대로 다시 한다
+    fills = get_new_fills(last_bill_id)
+
     # 기존 봇에서 업그레이드된 직후라면 손익 원장만 새로 시작
     start_ledger(state, curr_positions, total_eq)
     led = state["pnl"]
@@ -1329,7 +1344,6 @@ def main():
             dbg = f"🔧 [진단] get_recent_fills 예외: {e}"
         tg_send(dbg)
 
-    fills = get_new_fills(last_bill_id)
     fills = merge_fills(fills)  # 1분 이내 연속 체결은 하나로 합쳐서 이벤트를 만든다
     fill_groups = process_fills(fills, prev_positions, curr_positions)
     lever_events = detect_leverage_changes(prev_positions, curr_positions)
@@ -1345,7 +1359,7 @@ def main():
 
     # 체결 단위로 처리 + 저장을 묶는다: 텔레그램 전송 도중 실패해도, 그때까지 확실히
     # 보낸 체결까지는 체크포인트가 전진해있어서 다음 실행이 처음부터 다시 쏟아붓지 않는다.
-    for bill_id, events in fill_groups:
+    for bill_id, events, pos_key, pos_after in fill_groups:
         for ev in events:
             key = ev["key"]
             if ev["type"] == "entry":
@@ -1365,7 +1379,13 @@ def main():
             total_events += 1
             time.sleep(TELEGRAM_SEND_DELAY)
         # 이 체결(및 여기서 파생된 이벤트 전부)까지는 처리 완료 - 체크포인트 전진 후 즉시 저장
+        # (포지션도 같은 시점으로 맞춘다: 체크포인트만 나아가면 재시도 때 크기·평단이 처음 것으로 계산된다)
         state["last_bill_id"] = bill_id
+        if pos_after:
+            prev_positions[pos_key] = pos_after
+        else:
+            prev_positions.pop(pos_key, None)
+        state["positions"] = prev_positions
         state["thread_root_message_id"] = thread_ids
         state["entry_ts"] = entry_ts
         save_state(state)
